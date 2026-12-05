@@ -295,11 +295,77 @@ class CurrentEncoderTests(unittest.TestCase):
                 torch.testing.assert_close(first, expected[:, prefix_length:prefix_length + 1], rtol=1e-4, atol=1e-4)
                 torch.testing.assert_close(second, expected[:, prefix_length + 1:], rtol=1e-4, atol=1e-4)
 
-    def test_qwen35_rejects_image_input_before_loading_weights(self):
+    def test_qwen35_image_positions_match_forge_full_forward(self):
+        forge_root = Path(__file__).resolve().parents[3]
+        sys.path[:0] = [str(forge_root), str(forge_root / "modules_forge" / "packages")]
+        from dataclasses import replace
+        from backend.nn.llm.llama import Qwen35_9BConfig, Qwen35Transformer
+        from backend.operations import using_forge_operations
         import mistral_qwen35
 
-        with self.assertRaisesRegex(ValueError, "text input only"):
-            mistral_qwen35.generate("describe", [object()], 0.7, 10, 1, None, None, None)
+        config = replace(
+            Qwen35_9BConfig(), vocab_size=128, hidden_size=64,
+            intermediate_size=128, num_hidden_layers=2, num_attention_heads=4,
+            num_key_value_heads=2, linear_num_key_heads=2,
+            linear_num_value_heads=4, linear_key_head_dim=8,
+            linear_value_head_dim=8, layer_types=["linear_attention", "full_attention"],
+        )
+        config.head_dim = 16
+        config.mrope_section = [2, 1, 1]
+        with using_forge_operations(device=torch.device("cpu"), dtype=torch.float32):
+            core = Qwen35Transformer(config)
+        for parameter in core.parameters():
+            torch.nn.init.normal_(parameter, std=0.02)
+        embeddings = core.embed_tokens(torch.tensor([[5, 6, 7, 8, 9]]))
+        image_positions = torch.tensor([[0, 1, 1, 3, 4],
+                                        [0, 1, 2, 3, 4],
+                                        [0, 1, 1, 3, 4]])
+        expected = core(None, embeds=embeddings, position_ids=image_positions)[0]
+        actual, _ = mistral_qwen35.forward_cached(
+            core, embeddings, 0, position_ids=image_positions
+        )
+        torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
+
+    def test_qwen35_image_request_uses_forge_vision_tokens(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from backend import memory_management
+        from backend.nn.llm import qwen_vl
+        import mistral_current_encoder as imported_current
+        import mistral_qwen35
+
+        image_token = {"type": "image", "data": object()}
+        engine = SimpleNamespace(
+            _tokenize_with_weights=Mock(return_value=[[(10, 1.0), (image_token, 1.0)]]),
+            text_encoder=SimpleNamespace(process_tokens=Mock(return_value=(
+                torch.ones(1, 3, 2), None, None,
+                [{"type": "image", "index": 1, "size": 1, "extra": {"grid": torch.tensor([[1, 2, 2]])}}],
+            ))),
+        )
+        core = SimpleNamespace(config=SimpleNamespace(vocab_size=3, hidden_size=2),
+                               embed_tokens=Mock(return_value=torch.ones(1, 1, 2)))
+        clip = SimpleNamespace(patcher=SimpleNamespace(load_device=torch.device("cpu")))
+        tokenizer = SimpleNamespace(decode=Mock(return_value="described image"))
+        model = SimpleNamespace(text_processing_engine_qwen=engine)
+        positions = torch.tensor([[0, 1, 2], [0, 2, 2], [0, 1, 2]])
+        forward = Mock(return_value=(torch.ones(1, 1, 2), []))
+        with patch.object(mistral_qwen35, "get_encoder", return_value=(clip, tokenizer, core)), \
+             patch.object(mistral_qwen35, "_head_path", return_value="head"), \
+             patch.object(mistral_qwen35, "_load_head", return_value=torch.ones(3, 2)), \
+             patch.object(mistral_qwen35, "_head_rotation", return_value=None), \
+             patch.object(mistral_qwen35, "forward_cached", forward), \
+             patch.object(imported_current, "_image_tensor", return_value=torch.ones(1, 2, 2, 3)), \
+             patch.object(qwen_vl, "qwen2vl_mrope_position_ids", return_value=positions), \
+             patch.object(memory_management, "load_model_gpu"):
+            result = mistral_qwen35.generate(
+                "describe", [object()], 0, 2, 1, object(), model,
+                lambda *_: 7,
+            )
+        self.assertEqual(result, "described image")
+        self.assertFalse(hasattr(engine, "llama_template"))
+        self.assertIs(engine.text_encoder.process_tokens.call_args.args[0][0][1], image_token)
+        self.assertTrue(torch.equal(forward.call_args_list[0].kwargs["position_ids"], positions))
+        self.assertEqual(forward.call_args_list[1].args[2], 3)
 
 
 if __name__ == "__main__":

@@ -54,9 +54,12 @@ Extension for Forge/Stable Diffusion WebUI that generates prompts from images us
    - Enable `Stitch mode` below the previews to combine them left to right. Each image is scaled to the first image's height while keeping its aspect ratio.
 3. Choose or edit an initial preset prompt.
 4. Optionally paste an existing prompt into `Prompt to improve`.
-5. Choose a model.
-   - If LM Studio was started after WebUI, click `Refresh LM Studio models`.
-   - Choose `Current model text encoder` to generate locally with the selected Qwen 3VL 4B/8B or Qwen3.5 9B encoder.
+5. Choose `API mode`, `LMS mode`, or `CLIP mode`, then choose a model.
+   - Entering LMS mode refreshes the available LM Studio models automatically.
+   - Settings → Mistral++ → `Auto-unload models after request` releases LM Studio models and separately selected CLIP encoders after generation.
+   - Settings → Mistral++ also contains the ComfyUI folder and Python paths used for selected CLIP files. The bundled worker code runs with that ComfyUI installation; the `forge-ai-prompt` example folder is not required.
+   - In CLIP mode, `Current Text Encoder` is first and uses Forge's active text encoder. The remaining choices are text encoder files found by Forge. Qwen3.5 9B files load independently without changing Forge's selected model or text encoder.
+   - The current-encoder choice supports Qwen 3VL 4B/8B and Qwen3.5 9B. A separate file choice currently supports Qwen3.5 9B; other encoders show an error when used.
 6. Adjust sampling options (`Temperature`, `Max tokens`, `Top P`) if needed.
 7. Optionally enable `Quick mode` to send the result to the current tab's prompt field and start image generation automatically.
 8. Click `Get Prompt`.
@@ -74,7 +77,7 @@ Extension for Forge/Stable Diffusion WebUI that generates prompts from images us
 - LM Studio models are loaded from `/v1/models` and requests are sent to `/v1/chat/completions`.
 - Image support depends on the selected LM Studio model. Text-only local models may reject image input.
 - `Prompt to improve` is appended to the selected preset/instruction before the request is sent.
-- `Current model text encoder` supports Qwen 3VL 4B (Krea 2) and Qwen 3VL 8B (Qwen Image 2.1), including optional image input. It also supports text-only prompt generation with Forge's Qwen3.5 9B encoder (MOSS Image). Forge does not load that model's output head or visual tower for conditioning, so the extension reads the output head from the selected encoder module while reusing Forge's loaded language model. The Qwen3.5 path needs a selected module with a BF16/FP16/FP32 `lm_head.weight`; image input and unsupported head formats produce a clear error. Generation does not contact an API or LM Studio. Forge may still move the encoder between CPU and GPU according to its memory settings.
+- `Current Text Encoder` supports Qwen 3VL 4B (Krea 2), Qwen 3VL 8B (Qwen Image 2.1), and Qwen3.5 9B (MOSS Image), including optional image input. Selecting a separate Qwen3.5 9B file starts Mistral++'s private ComfyUI worker and uses Comfy's native `clip.generate`; Forge's selected model and encoder remain unchanged. Qwen3.5 generation skips its thinking block and returns the final answer. The worker releases GPU weights after each request. When Auto-unload is enabled, it also exits and frees the cached encoder; otherwise it stays available for the next request. Generation does not contact an API or LM Studio.
 
 ## License
 

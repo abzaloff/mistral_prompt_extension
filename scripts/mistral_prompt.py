@@ -8,6 +8,7 @@
 import io
 import json
 import base64
+import os
 import requests
 from urllib.parse import quote, urlsplit, urlunsplit
 from PIL import Image
@@ -43,8 +44,7 @@ GEMINI_MODELS_WITHOUT_SAMPLING = {
     "gemini-3.6-flash",
     "gemini-3.5-flash-lite",
 }
-MODEL_CHOICES = [
-    "Current model text encoder",
+API_MODEL_CHOICES = [
     "mistral: mistral-large-2512",
     "mistral: mistral-medium-latest",
     "mistral: mistral-small-latest",
@@ -55,7 +55,9 @@ MODEL_CHOICES = [
     *[f"gemini: {model}" for model in GEMINI_FREE_TIER_MODELS],
     *[f"openrouter: {model}" for model in OPENROUTER_MODELS],
 ]
-DEFAULT_MODEL_CHOICE = "Current model text encoder"
+DEFAULT_MODEL_CHOICE = "Current Text Encoder"
+MODEL_MODES = ("API mode", "LMS mode", "CLIP mode")
+DEFAULT_MODEL_MODE = "CLIP mode"
 
 # ========= Presets =========
 PRESETS_OPT_KEY = "mistral_presets_json"
@@ -210,14 +212,41 @@ def unload_forge_models():
     t.record("unload all models")
     print(f"Unloaded all models and cleared RAM/VRAM in {t.total:.1f}s")
 
-def get_model_choices(include_lmstudio=True, lmstudio_timeout=1.5):
-    choices = list(MODEL_CHOICES)
-    if include_lmstudio:
-        try:
-            choices.extend(fetch_lmstudio_model_choices(timeout=lmstudio_timeout))
-        except Exception:
-            pass
-    return choices
+def get_clip_model_choices():
+    """List Forge text encoder files; keep the active encoder as the first choice."""
+    from modules_forge import main_entry
+    from modules import paths
+
+    if not main_entry.module_list:
+        main_entry.refresh_models()
+    roots = _text_encoder_roots(paths)
+    names = []
+    for name, path in main_entry.module_list.items():
+        absolute = os.path.abspath(path)
+        if any(_is_under(absolute, root) for root in roots):
+            names.append(f"clip: {name}")
+    return [DEFAULT_MODEL_CHOICE, *sorted(names, key=str.casefold)]
+
+
+def get_model_choices(mode=DEFAULT_MODEL_MODE):
+    if mode == "API mode":
+        return list(API_MODEL_CHOICES)
+    if mode == "LMS mode":
+        return fetch_lmstudio_model_choices(timeout=5)
+    return get_clip_model_choices()
+
+
+def _text_encoder_roots(paths):
+    return [os.path.abspath(os.path.join(paths.models_path, "text_encoder")),
+            *map(os.path.abspath, shared.cmd_opts.text_encoder_dirs or [])]
+
+
+def _is_under(path, root):
+    try:
+        return os.path.normcase(os.path.commonpath((path, root))) == os.path.normcase(root)
+    except ValueError:
+        return False
+
 
 def encode_image_for_request(img):
     # Read image constraints from extension settings.
@@ -250,7 +279,7 @@ def encode_image_for_request(img):
 
 def normalize_model_choice(model_choice):
     model_choice = (model_choice or DEFAULT_MODEL_CHOICE).strip()
-    if model_choice == "Current model text encoder":
+    if model_choice in (DEFAULT_MODEL_CHOICE, "Current model text encoder"):
         return "current", "text encoder"
     if ":" not in model_choice:
         model_choice = DEFAULT_MODEL_CHOICE
@@ -258,7 +287,7 @@ def normalize_model_choice(model_choice):
     provider, model = model_choice.split(":", 1)
     provider = provider.strip().lower()
     model = model.strip()
-    if not model or provider not in ("mistral", "gemini", "groq", "lmstudio", "openrouter"):
+    if not model or provider not in ("mistral", "gemini", "groq", "lmstudio", "openrouter", "clip"):
         return normalize_model_choice(DEFAULT_MODEL_CHOICE)
     return provider, model
 
@@ -567,6 +596,18 @@ def send_to_lmstudio(model, prompt, images, temperature, maximum_tokens, top_p):
 
 def send_to_selected_model(model_choice, prompt, images, temperature, maximum_tokens, top_p):
     provider, model = normalize_model_choice(model_choice)
+    if provider == "clip":
+        from modules.call_queue import queue_lock
+        from mistral_standalone_encoder import generate_selected
+
+        with queue_lock:
+            # Keep Forge's checkpoint choice, but release its GPU weights so the
+            # independently selected text encoder has room to run.
+            sd_models.unload_model_weights()
+            return generate_selected(model, prompt, images, temperature, maximum_tokens, top_p,
+                                     auto_unload=shared.opts.mistral_auto_unload_models,
+                                     comfy_core=shared.opts.mistral_comfy_core,
+                                     comfy_python=shared.opts.mistral_comfy_python)
     if provider == "current":
         return generate_current_prompt(prompt, images, temperature, maximum_tokens, top_p)
     if provider == "openrouter":
@@ -860,15 +901,20 @@ class Script(scripts.Script):
   .mp-output-actions{display:grid !important;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--mp-gap);align-items:stretch;}
   .mp-output-actions .gr-button{width:100% !important;min-height:var(--mp-control-height) !important;}
 
-  /* keep LM Studio controls aligned as one compact row */
-  .mp-model-bar{align-items:flex-end !important;}
+  /* mode, flexible model choice, and LMS cleaner stay on one row */
+  .mp-model-bar{align-items:center !important;flex-wrap:nowrap !important;width:100% !important;}
+  .mp-model-mode-column{flex:0 0 342px !important;max-width:342px !important;}
+  .mp-model-select-column{flex:1 1 0 !important;max-width:none !important;min-width:0 !important;}
+  .mp-model-cleaner-column{flex:0 0 var(--mp-control-height) !important;max-width:var(--mp-control-height) !important;min-width:var(--mp-control-height) !important;}
+  .mp-model-mode .wrap{display:flex !important;flex-wrap:nowrap !important;gap:6px !important;}
+  .mp-model-mode label{display:inline-flex !important;white-space:nowrap !important;margin:0 !important;}
+  @media(max-width:640px){
+    .mp-model-bar{flex-wrap:wrap !important;}
+    .mp-model-mode-column{flex:1 1 100% !important;max-width:100% !important;}
+    .mp-model-select-column{flex:1 1 0 !important;}
+  }
   .mp-model-bar .gr-form{min-width:0 !important;}
   .mp-model-bar .gr-button{width:100% !important;}
-  .mp-lmstudio-memory-controls{
-    flex-wrap:nowrap !important;
-    gap:var(--mp-gap) !important;
-    align-items:center !important;
-  }
   .mp-vram-cleaner-btn,
   .mp-vram-cleaner-btn.gr-button,
   .mp-vram-cleaner-btn button{
@@ -889,13 +935,6 @@ class Script(scripts.Script):
     padding-top:0 !important;
     padding-bottom:0 !important;
   }
-  .mp-lmstudio-auto-unload,
-  .mp-lmstudio-auto-unload.gr-checkbox,
-  .mp-lmstudio-auto-unload label{
-    min-height:var(--mp-control-height) !important;
-    align-items:center !important;
-  }
-  .mp-lmstudio-auto-unload{min-width:190px;}
   /* fixed-height drop zone to avoid layout jumps while uploading */
   .mp-drop{position:relative;isolation:isolate;margin-top:var(--mp-gap) !important;margin-bottom:0;min-height:84px !important;height:84px !important;overflow:hidden;}
 
@@ -1018,34 +1057,23 @@ class Script(scripts.Script):
                 elem_id=self.elem_id("mp_model_bar"),
                 elem_classes=["mp-compact-row", "mp-primary-control-row", "mp-model-bar"],
             ):
-                current_model_choices = get_model_choices()
-                initial_is_lmstudio = normalize_model_choice(DEFAULT_MODEL_CHOICE)[0] == "lmstudio"
-                with gr.Column(scale=1, min_width=260):
-                    model_choice = gr.Dropdown(
-                        choices=current_model_choices,
-                        value=DEFAULT_MODEL_CHOICE,
-                        label="Model",
-                        info="Gemini and Groq entries have limited free API quotas that depend on the account and region.",
+                with gr.Column(scale=0, min_width=342, elem_classes=["mp-model-mode-column"]):
+                    model_mode = gr.Radio(
+                        choices=list(MODEL_MODES), value=DEFAULT_MODEL_MODE,
+                        show_label=False, container=False, elem_classes=["mp-model-mode"],
                     )
-                with gr.Column(scale=0, min_width=240, visible=initial_is_lmstudio) as auto_unload_col:
-                    with gr.Row(elem_classes=["mp-lmstudio-memory-controls"]):
-                        unload_forge_models_btn = ToolButton(
-                            value="\U0001f9f9",
-                            tooltip="Unload all models and clear RAM/VRAM",
-                            elem_id=self.elem_id("mp_unload_all_models"),
-                            elem_classes=["mp-vram-cleaner-btn"],
-                        )
-                        auto_unload_lmstudio = gr.Checkbox(
-                            label="Auto-unload LM model",
-                            value=False,
-                            elem_id=self.elem_id("mp_lmstudio_auto_unload"),
-                            elem_classes=["mp-lmstudio-auto-unload"],
-                        )
-                with gr.Column(scale=1, min_width=260):
-                    refresh_lmstudio_models_btn = gr.Button(
-                        "Refresh LM Studio models",
-                        elem_id=self.elem_id("mp_refresh_lmstudio_models"),
-                        elem_classes=["mp-rounded-btn", "mp-refresh-lmstudio-models"],
+                with gr.Column(scale=1, min_width=0, elem_classes=["mp-model-select-column"]):
+                    model_choice = gr.Dropdown(
+                        choices=get_clip_model_choices(),
+                        value=DEFAULT_MODEL_CHOICE,
+                        show_label=False,
+                    )
+                with gr.Column(scale=0, min_width=42, visible=True, elem_classes=["mp-model-cleaner-column"]) as model_cleaner_col:
+                    unload_forge_models_btn = ToolButton(
+                        value="\U0001f9f9",
+                        tooltip="Unload all models and clear RAM/VRAM",
+                        elem_id=self.elem_id("mp_unload_all_models"),
+                        elem_classes=["mp-vram-cleaner-btn"],
                     )
 
             unload_forge_models_btn.click(
@@ -1054,40 +1082,16 @@ class Script(scripts.Script):
                 outputs=[],
             )
 
-            def is_lmstudio_choice(model_name):
-                provider, _ = normalize_model_choice(model_name)
-                return provider == "lmstudio"
-
-            def update_lmstudio_options_visibility(model_name, auto_unload):
-                if is_lmstudio_choice(model_name):
-                    return (
-                        gr.update(visible=True),
-                        gr.update(value=True),
-                    )
-                return (
-                    gr.update(visible=False),
-                    gr.update(value=False),
-                )
-
-            def refresh_lmstudio_models(current_choice, auto_unload):
+            def change_model_mode(mode):
                 try:
-                    lmstudio_choices = fetch_lmstudio_model_choices(timeout=5)
+                    choices = get_model_choices(mode)
                 except Exception as exc:
-                    choices = list(MODEL_CHOICES)
-                    if current_choice and current_choice not in choices:
-                        choices.append(current_choice)
-                    message = f"Could not refresh LM Studio models: {exc}"
+                    choices = []
                     if hasattr(gr, "Warning"):
-                        gr.Warning(message)
-                    return (
-                        gr.update(choices=choices, value=current_choice or DEFAULT_MODEL_CHOICE),
-                        *update_lmstudio_options_visibility(current_choice, auto_unload),
-                    )
-
-                choices = [*MODEL_CHOICES, *lmstudio_choices]
-                value = current_choice if current_choice in choices else DEFAULT_MODEL_CHOICE
-                auto_col_update, auto_update = update_lmstudio_options_visibility(value, auto_unload)
-                return gr.update(choices=choices, value=value), auto_col_update, auto_update
+                        gr.Warning(f"Could not load {mode} models: {exc}")
+                value = choices[0] if choices else None
+                return (gr.update(choices=choices, value=value),
+                        gr.update(visible=mode in ("LMS mode", "CLIP mode")))
 
             # ===== Presets row =====
             presets_state = gr.State(get_presets())
@@ -1197,16 +1201,10 @@ class Script(scripts.Script):
                 outputs=[source_prompt_text],
             )
 
-            model_choice.change(
-                fn=update_lmstudio_options_visibility,
-                inputs=[model_choice, auto_unload_lmstudio],
-                outputs=[auto_unload_col, auto_unload_lmstudio],
-            )
-
-            refresh_lmstudio_models_btn.click(
-                fn=refresh_lmstudio_models,
-                inputs=[model_choice, auto_unload_lmstudio],
-                outputs=[model_choice, auto_unload_col, auto_unload_lmstudio],
+            model_mode.change(
+                fn=change_model_mode,
+                inputs=[model_mode],
+                outputs=[model_choice, model_cleaner_col],
             )
 
             def on_select_apply(name, presets):
@@ -1660,15 +1658,27 @@ class Script(scripts.Script):
                 elem_id=self.elem_id("mp_quick_mode"),
             )
 
-            def fetch_prompt(model_name, auto_unload, images, stitch, init_prompt, source_prompt, append, temp, max_toks, t_p):
+            def fetch_prompt(model_name, images, stitch, init_prompt, source_prompt, append, temp, max_toks, t_p):
+                provider, normalized_model = None, None
                 try:
+                    if not model_name:
+                        raise ValueError("Select a model first.")
                     provider, normalized_model = normalize_model_choice(model_name)
                     request_prompt = build_prompt_for_request(init_prompt, source_prompt)
                     request_images = stitch_images(images) if stitch else images
                     text = send_to_selected_model(model_name, request_prompt, request_images, temp, max_toks, t_p)
                     if (append or "").strip():
                         text = f"{text}, {append.strip()}"
-                    if auto_unload and provider == "lmstudio":
+                    return text
+                except Exception as e:
+                    message = str(e)
+                    if model_name and normalize_model_choice(model_name)[0] in ("current", "clip"):
+                        message = f"Selected CLIP encoder is unsupported or could not be loaded: {e}"
+                    if hasattr(gr, "Warning"):
+                        gr.Warning(message)
+                    return f"Error: {message}"
+                finally:
+                    if shared.opts.mistral_auto_unload_models and provider == "lmstudio":
                         try:
                             unload_lmstudio_model(normalized_model)
                         except Exception as unload_error:
@@ -1676,14 +1686,11 @@ class Script(scripts.Script):
                             print(f"Mistral++: {message}")
                             if hasattr(gr, "Warning"):
                                 gr.Warning(message)
-                    return text
-                except Exception as e:
-                    return f"Error: {e}"
 
             tab = "img2img" if is_img2img else "txt2img"
             get_prompt_btn.click(
                 fn=fetch_prompt,
-                inputs=[model_choice, auto_unload_lmstudio, images_state, stitch_mode, prompt_text, source_prompt_text, append_text, temperature, max_tokens, top_p],
+                inputs=[model_choice, images_state, stitch_mode, prompt_text, source_prompt_text, append_text, temperature, max_tokens, top_p],
                 outputs=[mistral_output],
             ).then(
                 fn=None,
@@ -1715,6 +1722,9 @@ def on_ui_settings():
         "openrouter_api_key",
         "lmstudio_api_base",
         "lmstudio_api_key",
+        "mistral_auto_unload_models",
+        "mistral_comfy_core",
+        "mistral_comfy_python",
         "mistral_image_max_size",
         "mistral_image_max_kb",
     )
@@ -1763,6 +1773,21 @@ def on_ui_settings():
     shared.opts.add_option(
         "lmstudio_api_key",
         shared.OptionInfo("", "LM Studio API Key (optional)", section=section)
+    )
+
+    shared.opts.add_option(
+        "mistral_auto_unload_models",
+        shared.OptionInfo(True, "Auto-unload models after request (LM Studio and selected CLIP files)", section=section)
+    )
+
+    shared.opts.add_option(
+        "mistral_comfy_core",
+        shared.OptionInfo(r"E:\Comfy_Top\ComfyUI", "ComfyUI folder for selected CLIP files", section=section)
+    )
+
+    shared.opts.add_option(
+        "mistral_comfy_python",
+        shared.OptionInfo(r"E:\Comfy_Top\ComfyUI\venv\Scripts\python.exe", "ComfyUI Python for selected CLIP files", section=section)
     )
 
     shared.opts.add_option(
