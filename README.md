@@ -56,10 +56,10 @@ Extension for Forge/Stable Diffusion WebUI that generates prompts from images us
 4. Optionally paste an existing prompt into `Prompt to improve`.
 5. Choose `API mode`, `LMS mode`, or `CLIP mode`, then choose a model.
    - Entering LMS mode refreshes the available LM Studio models automatically.
-   - Settings → Mistral++ → `Auto-unload models after request` releases LM Studio models and separately selected CLIP encoders after generation.
-   - Separate Qwen3.5 9B CLIP files use a private Comfy text backend downloaded into this extension at Forge startup. No separate ComfyUI installation or path configuration is needed. Start Forge without `--skip-install` for the first setup.
-   - In CLIP mode, `Current Text Encoder` is first and uses Forge's active text encoder. The remaining choices are text encoder files found by Forge. Qwen3.5 9B files load independently without changing Forge's selected model or text encoder.
-   - The current-encoder choice supports Qwen 3VL 4B/8B and Qwen3.5 9B. A separate file choice currently supports Qwen3.5 9B; other encoders show an error when used.
+   - Settings → Mistral++ → `Auto-unload models after request` releases LM Studio models and the private CLIP worker after generation.
+   - All CLIP generation, including `Current Text Encoder`, uses a private Comfy text backend downloaded into this extension at Forge startup. No separate ComfyUI installation or path configuration is needed. Start Forge without `--skip-install` for the first setup.
+   - In CLIP mode, `Current Text Encoder` is first and uses the text encoder file selected for Forge's active model. The remaining choices are text encoder files found by Forge. CLIP generation does not change Forge's selected checkpoint or text encoder.
+   - The current-encoder choice resolves the Qwen 3VL 4B/8B or Qwen3.5 9B file selected in Forge's `VAE / Text Encoder` field. CLIP file choices are loaded through the same private worker.
 6. Adjust sampling options (`Temperature`, `Max tokens`, `Top P`) if needed.
 7. Optionally enable `Quick mode` to send the result to the current tab's prompt field and start image generation automatically.
 8. Click `Get Prompt`.
@@ -77,7 +77,7 @@ Extension for Forge/Stable Diffusion WebUI that generates prompts from images us
 - LM Studio models are loaded from `/v1/models` and requests are sent to `/v1/chat/completions`.
 - Image support depends on the selected LM Studio model. Text-only local models may reject image input.
 - `Prompt to improve` is appended to the selected preset/instruction before the request is sent.
-- `Current Text Encoder` supports Qwen 3VL 4B (Krea 2), Qwen 3VL 8B (Qwen Image 2.1), and Qwen3.5 9B (MOSS Image), including optional image input. Selecting a separate Qwen3.5 9B file starts a private worker with Forge's Python and the extension's local Comfy backend; the worker uses Comfy's native `clip.generate`. Forge's selected model and encoder remain unchanged. The worker releases GPU weights after each request. Auto-unload also exits the worker and frees the cached encoder; otherwise it stays available for the next request. Generation does not contact an API or LM Studio.
+- `Current Text Encoder` supports Qwen 3VL 4B (Krea 2), Qwen 3VL 8B (Qwen Image 2.1), and Qwen3.5 9B (MOSS Image), including optional image input. Both current and separately selected CLIP choices run in a private worker with Forge's Python and the extension's local Comfy backend; the worker uses Comfy's native `clip.generate`. Forge's selected checkpoint and encoder choice remain unchanged, while their GPU weights are released for text generation and reloaded when Forge next needs them. The worker releases GPU weights after each request. Auto-unload also exits the worker and frees the cached encoder; otherwise it stays available for the next request. Generation does not contact an API or LM Studio.
 - The private backend downloads source from [ComfyUI](https://github.com/Comfy-Org/ComfyUI) at a pinned commit. Its license is included in the downloaded `.runtime` folder. This setup follows the private-worker approach used by [forge-ai-prompt](https://github.com/dar06051990-oss/forge-ai-prompt).
 
 ## License

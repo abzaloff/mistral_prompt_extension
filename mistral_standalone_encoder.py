@@ -33,6 +33,33 @@ def encoder_path(name):
     return Path(path).resolve()
 
 
+def current_encoder_name():
+    """Find the selected Forge model's Qwen encoder in its text-encoder modules."""
+    from modules import sd_models
+
+    from mistral_current_encoder import get_selected_sd_model
+
+    model_data = sd_models.model_data
+    sd_model = get_selected_sd_model(model_data, sd_models.forge_model_reload)
+    clip = getattr(getattr(sd_model, "forge_objects", None), "clip", None)
+    models = getattr(clip, "cond_stage_model", None)
+    if not any(getattr(models, key, None) is not None for key in ("qwen3vl_4b", "qwen3vl_8b", "qwen35_9b")):
+        raise ValueError("Current model has no supported Qwen text encoder.")
+
+    selected = model_data.forge_loading_parameters.get("additional_modules", [])
+    names = []
+    for module in selected:
+        path = Path(module).resolve()
+        try:
+            if encoder_path(path.name) == path:
+                names.append(path.name)
+        except ValueError:
+            continue
+    if len(names) != 1:
+        raise ValueError("Select exactly one Qwen text encoder file in Forge's VAE / Text Encoder field.")
+    return names[0]
+
+
 def _is_under(path, root):
     try:
         return os.path.normcase(os.path.commonpath((path, root))) == os.path.normcase(root)
@@ -86,7 +113,7 @@ def _start_worker():
 
 
 def generate_selected(name, prompt, images, temperature, maximum_tokens, top_p,
-                      auto_unload=False):
+                      auto_unload=False, progress_callback=None, progress_label="selected encoder"):
     """Generate text independently of Forge's current image/text encoder."""
     if not prompt or not prompt.strip():
         raise ValueError("Prompt is empty.")
@@ -125,7 +152,11 @@ def generate_selected(name, prompt, images, temperature, maximum_tokens, top_p,
                         current = ""
                     if current and current != progress and "/" in current:
                         progress = current
-                        print(f"\rMistral++ selected encoder: {current} tokens", end="", flush=True)
+                        print(f"\rMistral++ {progress_label}: {current} tokens", end="", flush=True)
+                        if progress_callback:
+                            values = current.split("/", 1)
+                            if len(values) == 2 and all(value.isdigit() for value in values):
+                                progress_callback(int(values[0]), int(values[1]))
                         progress_started = True
                 if process.poll() is not None:
                     raise RuntimeError(f"Comfy text worker exited with code {process.returncode}; see the Forge console.")
@@ -135,7 +166,11 @@ def generate_selected(name, prompt, images, temperature, maximum_tokens, top_p,
             if progress_path.is_file():
                 current = progress_path.read_text(encoding="ascii").strip()
                 if current and current != progress and "/" in current:
-                    print(f"\rMistral++ selected encoder: {current} tokens", end="", flush=True)
+                    print(f"\rMistral++ {progress_label}: {current} tokens", end="", flush=True)
+                    if progress_callback:
+                        values = current.split("/", 1)
+                        if len(values) == 2 and all(value.isdigit() for value in values):
+                            progress_callback(int(values[0]), int(values[1]))
                     progress_started = True
             result = json.loads(result_path.read_text(encoding="utf-8"))
             if not result.get("ok"):

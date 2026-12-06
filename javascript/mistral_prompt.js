@@ -134,9 +134,53 @@
         appRoot().querySelectorAll(".mp-drop").forEach(setupDrop);
     }
 
+    function setupTokenCounter(output) {
+        if (output.dataset.mpTokenCounterReady === "true") return;
+        output.dataset.mpTokenCounterReady = "true";
+
+        const update = () => {
+            const meta = output.querySelector(".progress-text");
+            const wrap = meta?.closest(".wrap");
+            if (!wrap) return;
+
+            const count = wrap.querySelector(".progress-level-inner")?.textContent?.match(/(\d+)\/(\d+)/);
+            const seconds = meta.textContent.match(/\d+(?:\.\d+)?s/)?.[0];
+            let counter = wrap.querySelector(".mp-token-counter");
+            if (!count || !seconds || wrap.classList.contains("hide")) {
+                counter?.remove();
+                if (wrap.classList.contains("mp-counter-active")) {
+                    wrap.classList.remove("mp-counter-active");
+                }
+                return;
+            }
+
+            if (!counter) {
+                counter = document.createElement("span");
+                counter.className = "mp-token-counter";
+                wrap.append(counter);
+            }
+            const value = `processing | ${seconds} | ${count[1]}/${count[2]}`;
+            if (counter.textContent !== value) counter.textContent = value;
+            if (!wrap.classList.contains("mp-counter-active")) wrap.classList.add("mp-counter-active");
+        };
+
+        new MutationObserver(update).observe(output, {
+            childList: true, characterData: true, attributes: true, subtree: true,
+        });
+        update();
+    }
+
+    function setupTokenCounters() {
+        appRoot().querySelectorAll(".mp-model-output").forEach(setupTokenCounter);
+    }
+
     onUiLoaded(() => {
         setupDeleteHandler();
         setupDropZones();
+        setupTokenCounters();
     });
-    onAfterUiUpdate(setupDropZones);
+    onAfterUiUpdate(() => {
+        setupDropZones();
+        setupTokenCounters();
+    });
 })();

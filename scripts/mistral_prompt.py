@@ -9,6 +9,7 @@ import io
 import json
 import base64
 import os
+import time
 import requests
 from urllib.parse import quote, urlsplit, urlunsplit
 from PIL import Image
@@ -16,7 +17,6 @@ from PIL import Image
 import gradio as gr
 from modules import scripts, shared, processing, sd_models, timer
 from modules.ui_components import ToolButton
-from mistral_current_encoder import generate_current_prompt
 from mistral_stitch import stitch_images
 
 MAX_IMAGES = 30
@@ -594,21 +594,23 @@ def send_to_lmstudio(model, prompt, images, temperature, maximum_tokens, top_p):
         return text.strip()
     raise ValueError("LM Studio returned an empty response.")
 
-def send_to_selected_model(model_choice, prompt, images, temperature, maximum_tokens, top_p):
+def send_to_selected_model(model_choice, prompt, images, temperature, maximum_tokens, top_p, progress_callback=None):
     provider, model = normalize_model_choice(model_choice)
-    if provider == "clip":
+    if provider in ("clip", "current"):
         from modules.call_queue import queue_lock
-        from mistral_standalone_encoder import generate_selected
+        from mistral_standalone_encoder import current_encoder_name, generate_selected
 
         with queue_lock:
+            if provider == "current":
+                model = current_encoder_name()
             # Keep Forge's checkpoint choice, but release its GPU weights so the
             # independently selected text encoder has room to run.
-            print("Mistral++: unloading Forge image model before separate CLIP generation...", flush=True)
+            print("Mistral++: unloading Forge image model before CLIP generation...", flush=True)
             sd_models.unload_model_weights()
             return generate_selected(model, prompt, images, temperature, maximum_tokens, top_p,
-                                     auto_unload=shared.opts.mistral_auto_unload_models)
-    if provider == "current":
-        return generate_current_prompt(prompt, images, temperature, maximum_tokens, top_p)
+                                     auto_unload=shared.opts.mistral_auto_unload_models,
+                                     progress_callback=progress_callback,
+                                     progress_label="current encoder" if provider == "current" else "selected encoder")
     if provider == "openrouter":
         return send_to_openrouter(model, prompt, images, temperature, maximum_tokens, top_p)
     if provider == "lmstudio":
@@ -799,6 +801,22 @@ class Script(scripts.Script):
   .mp-model-output textarea{
     max-height:120px !important;
     overflow-y:auto !important;
+  }
+  .mp-model-output .progress-level{
+    display:none !important;
+  }
+  .mp-model-output .mp-counter-active .progress-text{
+    visibility:hidden !important;
+  }
+  .mp-model-output .mp-token-counter{
+    position:absolute;
+    top:0;
+    right:0;
+    z-index:3;
+    padding:var(--size-1) var(--size-2);
+    color:var(--body-text-color);
+    font-size:var(--text-sm);
+    font-family:var(--font-mono);
   }
   .mp-preset-modal{
     position:fixed !important;
@@ -1657,7 +1675,8 @@ class Script(scripts.Script):
                 elem_id=self.elem_id("mp_quick_mode"),
             )
 
-            def fetch_prompt(model_name, images, stitch, init_prompt, source_prompt, append, temp, max_toks, t_p):
+            def fetch_prompt(model_name, images, stitch, init_prompt, source_prompt, append, temp, max_toks, t_p,
+                             progress=gr.Progress()):
                 provider, normalized_model = None, None
                 try:
                     if not model_name:
@@ -1665,7 +1684,17 @@ class Script(scripts.Script):
                     provider, normalized_model = normalize_model_choice(model_name)
                     request_prompt = build_prompt_for_request(init_prompt, source_prompt)
                     request_images = stitch_images(images) if stitch else images
-                    text = send_to_selected_model(model_name, request_prompt, request_images, temp, max_toks, t_p)
+                    last_progress = [0.0]
+
+                    def report_tokens(current, total):
+                        now = time.monotonic()
+                        if current == 0 or current == total or now - last_progress[0] >= 0.2:
+                            progress((current, total), desc=f"{current}/{total}", unit="")
+                            last_progress[0] = now
+
+                    callback = report_tokens if provider in ("current", "clip") else None
+                    text = send_to_selected_model(model_name, request_prompt, request_images,
+                                                  temp, max_toks, t_p, progress_callback=callback)
                     if (append or "").strip():
                         text = f"{text}, {append.strip()}"
                     return text
