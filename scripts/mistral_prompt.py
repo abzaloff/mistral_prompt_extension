@@ -17,6 +17,7 @@ from PIL import Image
 import gradio as gr
 from modules import scripts, shared, processing, sd_models, timer
 from modules.ui_components import ToolButton
+from mistral_cancellation import GenerationCancelled, generation_registry
 from mistral_stitch import stitch_images
 
 MAX_IMAGES = 30
@@ -594,23 +595,31 @@ def send_to_lmstudio(model, prompt, images, temperature, maximum_tokens, top_p):
         return text.strip()
     raise ValueError("LM Studio returned an empty response.")
 
-def send_to_selected_model(model_choice, prompt, images, temperature, maximum_tokens, top_p, progress_callback=None):
+def send_to_selected_model(model_choice, prompt, images, temperature, maximum_tokens, top_p,
+                           progress_callback=None, cancel_token=None):
     provider, model = normalize_model_choice(model_choice)
     if provider in ("clip", "current"):
         from modules.call_queue import queue_lock
-        from mistral_standalone_encoder import current_encoder_name, generate_selected
+        from mistral_standalone_encoder import current_encoder_name, generate_selected, unload_forge_text_encoder
 
         with queue_lock:
+            if cancel_token:
+                cancel_token.raise_if_cancelled()
             if provider == "current":
                 model = current_encoder_name()
-            # Keep Forge's checkpoint choice, but release its GPU weights so the
-            # independently selected text encoder has room to run.
-            print("Mistral++: unloading Forge image model before CLIP generation...", flush=True)
-            sd_models.unload_model_weights()
+            if cancel_token:
+                cancel_token.raise_if_cancelled()
+            if shared.opts.mistral_unload_text_encoder_only:
+                if unload_forge_text_encoder():
+                    print("Mistral++: unloaded Forge text encoder before CLIP generation.", flush=True)
+            else:
+                print("Mistral++: unloading Forge image model before CLIP generation...", flush=True)
+                sd_models.unload_model_weights()
             return generate_selected(model, prompt, images, temperature, maximum_tokens, top_p,
                                      auto_unload=shared.opts.mistral_auto_unload_models,
                                      progress_callback=progress_callback,
-                                     progress_label="current encoder" if provider == "current" else "selected encoder")
+                                     progress_label="current encoder" if provider == "current" else "selected encoder",
+                                     cancel_token=cancel_token)
     if provider == "openrouter":
         return send_to_openrouter(model, prompt, images, temperature, maximum_tokens, top_p)
     if provider == "lmstudio":
@@ -915,8 +924,8 @@ class Script(scripts.Script):
   .mp-upload-bar .gr-button{width:100%}
 
   /* output actions */
-  .mp-output-actions{display:grid !important;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--mp-gap);align-items:stretch;}
-  .mp-output-actions .gr-button{width:100% !important;min-height:var(--mp-control-height) !important;}
+  .mp-output-actions{display:flex !important;gap:var(--mp-gap);align-items:stretch;}
+  .mp-output-actions .gr-button{flex:1 1 0;min-width:0;width:100% !important;min-height:var(--mp-control-height) !important;}
 
   /* mode, flexible model choice, and LMS cleaner stay on one row */
   .mp-model-bar{align-items:center !important;flex-wrap:nowrap !important;width:100% !important;}
@@ -1664,10 +1673,18 @@ class Script(scripts.Script):
             )
             with gr.Row(
                 elem_id=self.elem_id("mp_output_actions"),
-                elem_classes=["mp-two-column-grid", "mp-output-actions"],
+                elem_classes=["mp-output-actions"],
             ):
                 get_prompt_btn = gr.Button("Get Prompt", elem_classes=["mp-rounded-btn"])
+                stop_prompt_btn = gr.Button("Stop", visible=True, elem_classes=["mp-rounded-btn"])
                 insert_btn = gr.Button("Insert into Prompt", elem_classes=["mp-rounded-btn"])
+            model_mode.change(
+                fn=lambda mode: gr.update(visible=mode == "CLIP mode"),
+                inputs=[model_mode],
+                outputs=[stop_prompt_btn],
+                queue=False,
+                show_progress=False,
+            )
             quick_mode = gr.Checkbox(
                 label="Quick mode",
                 info="Sends the generated prompt directly to image generation.",
@@ -1675,15 +1692,29 @@ class Script(scripts.Script):
                 elem_id=self.elem_id("mp_quick_mode"),
             )
 
+            tab = "img2img" if is_img2img else "txt2img"
+
+            def request_key(request):
+                return tab, getattr(request, "session_hash", None)
+
+            def stop_prompt(request: gr.Request):
+                generation_registry.stop(request_key(request))
+
             def fetch_prompt(model_name, images, stitch, init_prompt, source_prompt, append, temp, max_toks, t_p,
-                             progress=gr.Progress()):
+                             progress=gr.Progress(), request: gr.Request = None):
                 provider, normalized_model = None, None
+                cancel_token = None
+                key = request_key(request)
                 try:
                     if not model_name:
                         raise ValueError("Select a model first.")
                     provider, normalized_model = normalize_model_choice(model_name)
+                    if provider in ("current", "clip"):
+                        cancel_token = generation_registry.begin(key)
                     request_prompt = build_prompt_for_request(init_prompt, source_prompt)
                     request_images = stitch_images(images) if stitch else images
+                    if cancel_token:
+                        cancel_token.raise_if_cancelled()
                     last_progress = [0.0]
 
                     def report_tokens(current, total):
@@ -1694,11 +1725,21 @@ class Script(scripts.Script):
 
                     callback = report_tokens if provider in ("current", "clip") else None
                     text = send_to_selected_model(model_name, request_prompt, request_images,
-                                                  temp, max_toks, t_p, progress_callback=callback)
+                                                  temp, max_toks, t_p, progress_callback=callback,
+                                                  cancel_token=cancel_token)
+                    if cancel_token:
+                        cancel_token.raise_if_cancelled()
                     if (append or "").strip():
                         text = f"{text}, {append.strip()}"
                     return text
+                except GenerationCancelled:
+                    return ""
                 except Exception as e:
+                    if cancel_token:
+                        try:
+                            cancel_token.raise_if_cancelled()
+                        except GenerationCancelled:
+                            return ""
                     message = str(e)
                     if model_name and normalize_model_choice(model_name)[0] in ("current", "clip"):
                         message = f"Selected CLIP encoder is unsupported or could not be loaded: {e}"
@@ -1706,6 +1747,8 @@ class Script(scripts.Script):
                         gr.Warning(message)
                     return f"Error: {message}"
                 finally:
+                    if cancel_token:
+                        generation_registry.finish(key, cancel_token)
                     if shared.opts.mistral_auto_unload_models and provider == "lmstudio":
                         try:
                             unload_lmstudio_model(normalized_model)
@@ -1715,7 +1758,6 @@ class Script(scripts.Script):
                             if hasattr(gr, "Warning"):
                                 gr.Warning(message)
 
-            tab = "img2img" if is_img2img else "txt2img"
             get_prompt_btn.click(
                 fn=fetch_prompt,
                 inputs=[model_choice, images_state, stitch_mode, prompt_text, source_prompt_text, append_text, temperature, max_tokens, top_p],
@@ -1725,6 +1767,14 @@ class Script(scripts.Script):
                 inputs=[mistral_output, quick_mode],
                 outputs=[mistral_output],
                 _js=f"(p, enabled) => window.mistralPromptQuickGenerate(p, enabled, '{tab}')",
+            )
+
+            stop_prompt_btn.click(
+                fn=stop_prompt,
+                inputs=[],
+                outputs=[],
+                queue=False,
+                show_progress=False,
             )
 
             insert_btn.click(
@@ -1751,6 +1801,7 @@ def on_ui_settings():
         "lmstudio_api_base",
         "lmstudio_api_key",
         "mistral_auto_unload_models",
+        "mistral_unload_text_encoder_only",
         "mistral_image_max_size",
         "mistral_image_max_kb",
     )
@@ -1804,6 +1855,11 @@ def on_ui_settings():
     shared.opts.add_option(
         "mistral_auto_unload_models",
         shared.OptionInfo(True, "Auto-unload models after request (LM Studio and selected CLIP files)", section=section)
+    )
+
+    shared.opts.add_option(
+        "mistral_unload_text_encoder_only",
+        shared.OptionInfo(False, "Unload only Forge text encoder for CLIP generation", section=section)
     )
 
     shared.opts.add_option(

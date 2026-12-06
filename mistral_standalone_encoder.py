@@ -8,12 +8,13 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from threading import RLock
+from threading import Lock, RLock
 
 from mistral_runtime import CORE, ready
 
 
 _lock = RLock()
+_worker_state_lock = Lock()
 _worker = None
 _worker_key = None
 
@@ -60,6 +61,29 @@ def current_encoder_name():
     return names[0]
 
 
+def unload_forge_text_encoder():
+    """Release only Forge's loaded CLIP weights; keep its image model intact."""
+    from backend import memory_management
+    from modules import sd_models
+
+    sd_model = sd_models.model_data.sd_model
+    clip = getattr(getattr(sd_model, "forge_objects", None), "clip", None)
+    patcher = getattr(clip, "patcher", None)
+    if patcher is None:
+        return False
+
+    loaded = memory_management.current_loaded_models
+    keep_loaded = [entry for entry in loaded
+                   if entry.model is None or entry.model.model is not patcher.model]
+    if len(keep_loaded) == len(loaded):
+        return False
+
+    # Forge's free_memory() detaches the CLIP patcher and moves its weights to
+    # the offload device. Keep every other loaded patcher, including UNet/VAE.
+    memory_management.free_memory(1e30, patcher.load_device, keep_loaded=keep_loaded)
+    return True
+
+
 def _is_under(path, root):
     try:
         return os.path.normcase(os.path.commonpath((path, root))) == os.path.normcase(root)
@@ -70,7 +94,8 @@ def _is_under(path, root):
 def _stop_worker():
     global _worker, _worker_key
 
-    process, _worker, _worker_key = _worker, None, None
+    with _worker_state_lock:
+        process, _worker, _worker_key = _worker, None, None
     if process is None:
         return
     if process.poll() is None:
@@ -113,7 +138,8 @@ def _start_worker():
 
 
 def generate_selected(name, prompt, images, temperature, maximum_tokens, top_p,
-                      auto_unload=False, progress_callback=None, progress_label="selected encoder"):
+                      auto_unload=False, progress_callback=None, progress_label="selected encoder",
+                      cancel_token=None):
     """Generate text independently of Forge's current image/text encoder."""
     if not prompt or not prompt.strip():
         raise ValueError("Prompt is empty.")
@@ -124,9 +150,16 @@ def generate_selected(name, prompt, images, temperature, maximum_tokens, top_p,
     with _lock, tempfile.TemporaryDirectory(prefix="mistral_clip_") as temporary:
         progress_started = False
         try:
+            if cancel_token:
+                cancel_token.raise_if_cancelled()
             process = _start_worker()
+            if cancel_token:
+                cancel_token.set_cancel_action(_stop_worker)
+                cancel_token.raise_if_cancelled()
             image_paths = []
             for index, image in enumerate(images or []):
+                if cancel_token:
+                    cancel_token.raise_if_cancelled()
                 image_path = Path(temporary) / f"image_{index}.png"
                 image.save(image_path)
                 image_paths.append(str(image_path))
@@ -141,10 +174,14 @@ def generate_selected(name, prompt, images, temperature, maximum_tokens, top_p,
             }
             process.stdin.write((json.dumps(request, ensure_ascii=False) + "\n").encode("utf-8"))
             process.stdin.flush()
+            if cancel_token:
+                cancel_token.raise_if_cancelled()
             deadline = time.monotonic() + 600
             progress = None
             print(f"Mistral++: loading {name} and preparing generation...", flush=True)
             while not result_path.is_file():
+                if cancel_token:
+                    cancel_token.raise_if_cancelled()
                 if progress_path.is_file():
                     try:
                         current = progress_path.read_text(encoding="ascii").strip()
@@ -159,10 +196,14 @@ def generate_selected(name, prompt, images, temperature, maximum_tokens, top_p,
                                 progress_callback(int(values[0]), int(values[1]))
                         progress_started = True
                 if process.poll() is not None:
+                    if cancel_token:
+                        cancel_token.raise_if_cancelled()
                     raise RuntimeError(f"Comfy text worker exited with code {process.returncode}; see the Forge console.")
                 if time.monotonic() > deadline:
                     raise TimeoutError("Comfy text generation exceeded 10 minutes.")
                 time.sleep(0.05)
+            if cancel_token:
+                cancel_token.raise_if_cancelled()
             if progress_path.is_file():
                 current = progress_path.read_text(encoding="ascii").strip()
                 if current and current != progress and "/" in current:
@@ -178,8 +219,12 @@ def generate_selected(name, prompt, images, temperature, maximum_tokens, top_p,
             return result["text"]
         except BaseException:
             _stop_worker()
+            if cancel_token:
+                cancel_token.raise_if_cancelled()
             raise
         finally:
+            if cancel_token:
+                cancel_token.clear_cancel_action()
             if progress_started:
                 print()
             if auto_unload:
