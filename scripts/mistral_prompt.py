@@ -603,11 +603,10 @@ def send_to_selected_model(model_choice, prompt, images, temperature, maximum_to
         with queue_lock:
             # Keep Forge's checkpoint choice, but release its GPU weights so the
             # independently selected text encoder has room to run.
+            print("Mistral++: unloading Forge image model before separate CLIP generation...", flush=True)
             sd_models.unload_model_weights()
             return generate_selected(model, prompt, images, temperature, maximum_tokens, top_p,
-                                     auto_unload=shared.opts.mistral_auto_unload_models,
-                                     comfy_core=shared.opts.mistral_comfy_core,
-                                     comfy_python=shared.opts.mistral_comfy_python)
+                                     auto_unload=shared.opts.mistral_auto_unload_models)
     if provider == "current":
         return generate_current_prompt(prompt, images, temperature, maximum_tokens, top_p)
     if provider == "openrouter":
@@ -1723,8 +1722,6 @@ def on_ui_settings():
         "lmstudio_api_base",
         "lmstudio_api_key",
         "mistral_auto_unload_models",
-        "mistral_comfy_core",
-        "mistral_comfy_python",
         "mistral_image_max_size",
         "mistral_image_max_kb",
     )
@@ -1778,16 +1775,6 @@ def on_ui_settings():
     shared.opts.add_option(
         "mistral_auto_unload_models",
         shared.OptionInfo(True, "Auto-unload models after request (LM Studio and selected CLIP files)", section=section)
-    )
-
-    shared.opts.add_option(
-        "mistral_comfy_core",
-        shared.OptionInfo(r"E:\Comfy_Top\ComfyUI", "ComfyUI folder for selected CLIP files", section=section)
-    )
-
-    shared.opts.add_option(
-        "mistral_comfy_python",
-        shared.OptionInfo(r"E:\Comfy_Top\ComfyUI\venv\Scripts\python.exe", "ComfyUI Python for selected CLIP files", section=section)
     )
 
     shared.opts.add_option(

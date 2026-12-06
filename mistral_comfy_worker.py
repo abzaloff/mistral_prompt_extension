@@ -1,6 +1,6 @@
 """Private ComfyUI text-generation worker for Mistral++ CLIP file choices.
 
-This process uses the user's installed ComfyUI core and Python environment.
+This process uses the private pinned Comfy backend and Forge's Python.
 It does not import or depend on the forge-ai-prompt example extension.
 """
 
@@ -120,6 +120,7 @@ def _generate(request, engine):
                 mtp=False,
             )
             decoded = _clip.decode(generated)
+            report_progress(len(generated), int(request["maximum_tokens"]))
     finally:
         comfy.utils.set_progress_bar_global_hook(previous_hook)
     result = decoded.rpartition("</think>")[-1].strip()
