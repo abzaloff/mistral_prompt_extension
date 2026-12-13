@@ -18,6 +18,7 @@ import gradio as gr
 from modules import scripts, shared, processing, sd_models, timer
 from modules.ui_components import ToolButton
 from mistral_cancellation import GenerationCancelled, generation_registry
+from mistral_presets import PRESETS_DIR, PresetStore
 from mistral_stitch import stitch_images
 
 MAX_IMAGES = 30
@@ -61,7 +62,7 @@ MODEL_MODES = ("API mode", "LMS mode", "CLIP mode")
 DEFAULT_MODEL_MODE = "CLIP mode"
 
 # ========= Presets =========
-PRESETS_OPT_KEY = "mistral_presets_json"
+LEGACY_PRESETS_OPT_KEY = "mistral_presets_json"
 OLD_LMSTUDIO_LLM_PRESET = "Improve the prompt. Analyze the tokens and rewrite the prompt in clear English. Give an expanded answer in English."
 LMSTUDIO_LLM_PRESET = "Rewrite the user's input into one clear, detailed English image prompt. Accept any input format, including comma-separated tokens, short notes, fragments, or natural language. Expand the idea into a coherent descriptive prompt with richer visual detail, while preserving the original subject, mood, style, composition, and important attributes. Do not add unrelated elements. Output only one final prompt in English. Do not include explanations, labels, introductions, alternatives, bullet points, quotation marks, or any extra text."
 DEFAULT_PRESETS = {
@@ -69,55 +70,26 @@ DEFAULT_PRESETS = {
     "SDXL - Tokens": "Describe the image using only comma-separated tokens",
     "LM Studio LLM": LMSTUDIO_LLM_PRESET,
 }
+_preset_store = PresetStore(PRESETS_DIR)
 
-def _ensure_presets_in_opts():
-    raw = shared.opts.data.get(PRESETS_OPT_KEY, "").strip()
-    if not raw:
-        set_presets(DEFAULT_PRESETS, merge_defaults=False)
-        return
 
+def _initialize_presets():
+    raw = shared.opts.data.get(LEGACY_PRESETS_OPT_KEY)
     try:
-        data = json.loads(raw)
-    except Exception:
-        return
+        legacy = json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        legacy = None
+    if not isinstance(legacy, dict) or not all(
+        isinstance(name, str) and name and isinstance(text, str) for name, text in legacy.items()
+    ):
+        legacy = None
+    elif legacy.get("LM Studio LLM") == OLD_LMSTUDIO_LLM_PRESET:
+        legacy = {**legacy, "LM Studio LLM": LMSTUDIO_LLM_PRESET}
 
-    if not isinstance(data, dict):
-        return
-
-    changed = False
-    if data.get("LM Studio LLM") == OLD_LMSTUDIO_LLM_PRESET:
-        data["LM Studio LLM"] = LMSTUDIO_LLM_PRESET
-        changed = True
-    if changed:
-        set_presets(data, merge_defaults=False)
-
-def get_presets():
-    _ensure_presets_in_opts()
-    raw = shared.opts.data.get(PRESETS_OPT_KEY, "{}")
-    try:
-        data = json.loads(raw)
-        return data if isinstance(data, dict) else dict(DEFAULT_PRESETS)
-    except Exception:
-        return dict(DEFAULT_PRESETS)
-
-def set_presets(presets: dict, merge_defaults: bool = False):
-    data = dict(presets or {})
-    if merge_defaults:
-        for name, text in DEFAULT_PRESETS.items():
-            data.setdefault(name, text)
-    value = json.dumps(data, ensure_ascii=False)
-    try:
-        if PRESETS_OPT_KEY in shared.opts.data_labels:
-            shared.opts.set(PRESETS_OPT_KEY, value, run_callbacks=False)
-        else:
-            shared.opts.data[PRESETS_OPT_KEY] = value
-        shared.opts.save(shared.config_filename)
-    except Exception as exc:
-        try:
-            shared.opts.data[PRESETS_OPT_KEY] = value
-            shared.opts.save(shared.config_filename)
-        except Exception as fallback_exc:
-            raise RuntimeError(f"Failed to save Mistral presets to config: {fallback_exc}") from fallback_exc
+    _preset_store.initialize(DEFAULT_PRESETS, legacy)
+    if legacy is not None:
+        # Forge drops the imported setting from disk on its next normal settings save.
+        shared.opts.data.pop(LEGACY_PRESETS_OPT_KEY, None)
 
 # ========= API backends =========
 
@@ -640,7 +612,7 @@ class Script(scripts.Script):
         return scripts.AlwaysVisible
 
     def ui(self, is_img2img):
-        _ensure_presets_in_opts()
+        _initialize_presets()
 
         with gr.Accordion(
             "Mistral++",
@@ -1120,11 +1092,12 @@ class Script(scripts.Script):
                         gr.update(visible=mode in ("LMS mode", "CLIP mode")))
 
             # ===== Presets row =====
-            presets_state = gr.State(get_presets())
-            preset_names = sorted(list(get_presets().keys()))
+            initial_presets = _preset_store.load()
+            presets_state = gr.State(initial_presets)
+            preset_names = sorted(initial_presets)
             editor_visible = gr.State(False)
             initial_preset_name = preset_names[0] if preset_names else None
-            initial_preset_text = get_presets().get(initial_preset_name, "") if initial_preset_name else ""
+            initial_preset_text = initial_presets.get(initial_preset_name, "")
 
             with gr.Row(
                 elem_id=self.elem_id("mp_preset_bar"),
@@ -1234,7 +1207,7 @@ class Script(scripts.Script):
             )
 
             def on_select_apply(name, presets):
-                presets = get_presets()
+                presets = _preset_store.load()
                 if not name:
                     return gr.update(), "", ""
                 text = presets.get(name, "")
@@ -1250,7 +1223,7 @@ class Script(scripts.Script):
             )
 
             def refresh_presets(curr_name, curr_text, editor_value):
-                presets = get_presets()
+                presets = _preset_store.load()
                 names = sorted(list(presets.keys()))
                 value = curr_name if curr_name in presets else (names[0] if names else None)
                 text = presets.get(value or "", "")
@@ -1273,7 +1246,7 @@ class Script(scripts.Script):
             )
 
             def toggle_editor(vis, curr_name, curr_text, presets):
-                presets = get_presets()
+                presets = _preset_store.load()
                 names = sorted(list(presets.keys()))
                 opening = not bool(vis)
                 if opening:
@@ -1306,19 +1279,9 @@ class Script(scripts.Script):
                 outputs=[preset_editor, editor_visible],
             )
 
-            def unique_preset_name(presets, base_name):
-                existing = set((presets or {}).keys())
-                base_name = (base_name or "New preset").strip() or "New preset"
-                if base_name not in existing:
-                    return base_name
-                idx = 2
-                while f"{base_name} {idx}" in existing:
-                    idx += 1
-                return f"{base_name} {idx}"
-
             def new_preset_form(presets):
-                presets = get_presets()
-                name = unique_preset_name(presets, "New preset")
+                presets = _preset_store.load()
+                name = _preset_store.unique_name(presets, "New preset")
                 return (
                     gr.update(value=None),
                     gr.update(value=name),
@@ -1333,7 +1296,7 @@ class Script(scripts.Script):
             )
 
             def editor_on_select(name, presets):
-                presets = get_presets()
+                presets = _preset_store.load()
                 txt = (presets or {}).get(name or "", "")
                 return name or "", txt, gr.update(visible=False, value="")
 
@@ -1344,9 +1307,9 @@ class Script(scripts.Script):
             )
 
             def save_preset(presets, selected_name, name, text):
-                presets = get_presets()
                 name = (name or "").strip()
                 if not name:
+                    presets = _preset_store.load()
                     names = sorted(list(presets.keys()))
                     return (
                         presets,
@@ -1357,12 +1320,10 @@ class Script(scripts.Script):
                         gr.update(),
                         gr.update(),
                     )
-                new = dict(presets)
-                selected_name = (selected_name or "").strip()
-                if selected_name and selected_name != name and selected_name in new:
-                    del new[selected_name]
-                new[name] = text or ""
-                set_presets(new)
+                try:
+                    new = _preset_store.save(name, text or "", selected_name)
+                except PermissionError as exc:
+                    raise gr.Error(str(exc)) from exc
                 names = sorted(list(new.keys()))
                 return (
                     new,
@@ -1381,12 +1342,9 @@ class Script(scripts.Script):
             )
 
             def duplicate_preset(presets, name, text):
-                presets = get_presets()
                 source_name = (name or "").strip() or "Preset"
-                new_name = unique_preset_name(presets, f"{source_name} Copy")
-                new_text = text or presets.get(source_name, "")
-                presets[new_name] = new_text
-                set_presets(presets)
+                new_name, presets = _preset_store.duplicate(source_name, text)
+                new_text = presets[new_name]
                 names = sorted(list(presets.keys()))
                 return (
                     presets,
@@ -1407,13 +1365,9 @@ class Script(scripts.Script):
             )
 
             def delete_preset(presets, name, _):
-                presets = get_presets()
                 name = (name or "").strip()
-                new = dict(presets)
-                msg = ""
-                if name in new:
-                    del new[name]
-                    set_presets(new)
+                new, deleted = _preset_store.delete(name)
+                if deleted:
                     msg = f"Preset '{name}' deleted."
                 else:
                     msg = f"Preset '{name}' not found."

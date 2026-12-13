@@ -14,7 +14,7 @@ Extension for Forge/Stable Diffusion WebUI that generates prompts from images us
 - Can send a reusable instruction plus a separate source prompt for local text-model prompt improvement
 - Lets you append extra text to the generated prompt
 - Inserts the result directly into `txt2img` or `img2img` prompt field
-- Includes editable prompt presets stored in WebUI settings
+- Stores each editable system prompt in a separate UTF-8 `.txt` file in the extension's `presets/` folder
 
 ## Requirements
 
@@ -46,6 +46,12 @@ Extension for Forge/Stable Diffusion WebUI that generates prompts from images us
      - `Max image size sent to model (longest side, px)`
      - `Max JPEG size sent to model (KB)`
 5. Apply settings and reload UI if needed.
+
+Forge creates `presets/` automatically when it runs the extension installer. The extension also creates it when its UI first loads after installation or an update and imports existing presets from Forge settings. After import, the presets survive resetting or deleting `config.json`. Forge removes the imported entry from `config.json` the next time it saves settings. Git ignores the preset folder, including its import marker.
+
+Use **Refresh** in Mistral++ to reload the preset list after adding or editing files in `presets/`.
+To share presets with ComfyUI LLM++, point the Forge extension's `presets` directory symlink at the ComfyUI extension's `presets` directory. Both editors then use the same files, and changes made in either editor show up after refreshing the other.
+Individual file symlinks are also supported. Saving under the same name updates the target file. Renaming creates a new local file and removes the old link. Deleting removes the link.
 
 ## How To Use
 
