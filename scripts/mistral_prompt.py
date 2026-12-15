@@ -33,6 +33,8 @@ OPENROUTER_MODELS = [
     "google/gemma-4-31b-it:free",
 ]
 LMSTUDIO_DEFAULT_API_BASE = "http://127.0.0.1:1234/v1"
+UNSLOTH_DEFAULT_API_BASE = "http://127.0.0.1:8888/v1"
+LOCAL_PROVIDER_NAMES = {"lmstudio": "LM Studio", "unsloth": "Unsloth Studio"}
 GEMINI_FREE_TIER_MODELS = [
     "gemini-3.6-flash",
     "gemini-3.5-flash",
@@ -58,7 +60,8 @@ API_MODEL_CHOICES = [
     *[f"openrouter: {model}" for model in OPENROUTER_MODELS],
 ]
 DEFAULT_MODEL_CHOICE = "Current Text Encoder"
-MODEL_MODES = ("API mode", "LMS mode", "CLIP mode")
+LOCAL_MODEL_MODES = {"LMS mode": "lmstudio", "Unsloth mode": "unsloth"}
+MODEL_MODES = ("API mode", *LOCAL_MODEL_MODES, "CLIP mode")
 DEFAULT_MODEL_MODE = "CLIP mode"
 
 # ========= Presets =========
@@ -97,7 +100,8 @@ def _initialize_presets():
 _mistral_session = None
 _gemini_session = None
 _groq_session = None
-_lmstudio_session = None
+_local_sessions = {}
+_unsloth_alias_targets = {}
 
 def get_mistral_session():
     global _mistral_session
@@ -117,17 +121,20 @@ def get_groq_session():
         _groq_session = requests.Session()
     return _groq_session
 
-def get_lmstudio_session():
-    global _lmstudio_session
-    if _lmstudio_session is None:
-        _lmstudio_session = requests.Session()
-    return _lmstudio_session
+def get_local_session(provider):
+    if provider not in _local_sessions:
+        _local_sessions[provider] = requests.Session()
+    return _local_sessions[provider]
 
-def get_lmstudio_api_base():
-    return (shared.opts.data.get("lmstudio_api_base", LMSTUDIO_DEFAULT_API_BASE) or LMSTUDIO_DEFAULT_API_BASE).strip().rstrip("/")
+def get_local_api_base(provider):
+    default = LMSTUDIO_DEFAULT_API_BASE if provider == "lmstudio" else UNSLOTH_DEFAULT_API_BASE
+    api_base = (shared.opts.data.get(f"{provider}_api_base") or "").strip().rstrip("/") or default
+    if provider == "unsloth" and not api_base.endswith("/v1"):
+        api_base += "/v1"
+    return api_base
 
 def get_lmstudio_native_api_base():
-    api_base = get_lmstudio_api_base()
+    api_base = get_local_api_base("lmstudio")
     parsed = urlsplit(api_base)
     path = parsed.path.rstrip("/")
     if path.endswith("/v1"):
@@ -135,49 +142,67 @@ def get_lmstudio_native_api_base():
     path = f"{path}/api/v1"
     return urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
 
-def get_lmstudio_headers():
+def get_local_headers(provider):
     headers = {
         "Content-Type": "application/json",
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
     }
-    api_key = (shared.opts.data.get("lmstudio_api_key", "") or "").strip()
+    api_key = (shared.opts.data.get(f"{provider}_api_key") or "").strip()
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     return headers
 
-def fetch_lmstudio_model_choices(timeout=5):
-    api_base = get_lmstudio_api_base()
-    resp = get_lmstudio_session().get(
+def fetch_local_model_choices(provider):
+    api_base = get_local_api_base(provider)
+    resp = get_local_session(provider).get(
         f"{api_base}/models",
-        headers=get_lmstudio_headers(),
-        timeout=timeout,
+        headers=get_local_headers(provider),
+        timeout=15 if provider == "unsloth" else 5,
     )
-    resp.raise_for_status()
-    payload = resp.json()
+    payload = read_local_response(resp, provider)
     models = []
+    aliases = {}
     for item in payload.get("data", []):
-        model_id = item.get("id") if isinstance(item, dict) else None
-        if model_id:
-            models.append(f"lmstudio: {model_id}")
+        if not isinstance(item, dict):
+            continue
+        if provider == "unsloth" and item.get("task") in (
+            "text-to-image", "text-to-video", "automatic-speech-recognition",
+            "text-to-speech", "audio-to-audio", "feature-extraction", "embedding",
+        ):
+            continue
+        model_id = item.get("id")
+        if isinstance(model_id, str) and model_id.strip():
+            models.append(f"{provider}: {model_id}")
+            target = item.get("alias_for")
+            if isinstance(target, str) and target:
+                aliases[model_id] = target
+    if provider == "unsloth":
+        _unsloth_alias_targets[api_base] = aliases
     return sorted(set(models))
 
 def unload_lmstudio_model(model, timeout=10):
     api_base = get_lmstudio_native_api_base()
-    resp = get_lmstudio_session().post(
+    resp = get_local_session("lmstudio").post(
         f"{api_base}/models/unload",
-        headers=get_lmstudio_headers(),
+        headers=get_local_headers("lmstudio"),
         json={"instance_id": model},
         timeout=timeout,
     )
-    if not resp.ok:
-        try:
-            err = resp.json().get("error", {})
-            message = err.get("message") if isinstance(err, dict) else None
-            message = message or resp.text
-        except Exception:
-            message = resp.text or resp.reason
-        raise ValueError(f"LM Studio unload error {resp.status_code}: {message}")
-    return resp.json()
+    return read_local_response(resp, "lmstudio", operation="unload")
+
+def unload_unsloth_model(model, timeout=30):
+    provider = "unsloth"
+    api_base = get_local_api_base(provider)
+    target = _unsloth_alias_targets.get(api_base, {}).get(model, model)
+    resp = get_local_session(provider).post(
+        f"{api_base.removesuffix('/v1')}/api/inference/unload",
+        headers=get_local_headers(provider),
+        json={"model_path": target},
+        timeout=timeout,
+    )
+    payload = read_local_response(resp, provider, operation="unload")
+    if payload.get("status") != "unloaded":
+        raise ValueError(f"Unsloth Studio did not confirm unload of {model}.")
 
 def unload_forge_models():
     t = timer.Timer()
@@ -204,8 +229,8 @@ def get_clip_model_choices():
 def get_model_choices(mode=DEFAULT_MODEL_MODE):
     if mode == "API mode":
         return list(API_MODEL_CHOICES)
-    if mode == "LMS mode":
-        return fetch_lmstudio_model_choices(timeout=5)
+    if mode in LOCAL_MODEL_MODES:
+        return fetch_local_model_choices(LOCAL_MODEL_MODES[mode])
     return get_clip_model_choices()
 
 
@@ -260,7 +285,7 @@ def normalize_model_choice(model_choice):
     provider, model = model_choice.split(":", 1)
     provider = provider.strip().lower()
     model = model.strip()
-    if not model or provider not in ("mistral", "gemini", "groq", "lmstudio", "openrouter", "clip"):
+    if not model or provider not in ("mistral", "gemini", "groq", "openrouter", "clip", *LOCAL_PROVIDER_NAMES):
         return normalize_model_choice(DEFAULT_MODEL_CHOICE)
     return provider, model
 
@@ -514,7 +539,29 @@ def send_to_openrouter(model, prompt, images, temperature, maximum_tokens, top_p
     raise ValueError("OpenRouter returned an empty response.")
 
 
-def send_to_lmstudio(model, prompt, images, temperature, maximum_tokens, top_p):
+def read_local_response(resp, provider, operation="API"):
+    name = LOCAL_PROVIDER_NAMES[provider]
+    try:
+        payload = resp.json()
+    except ValueError:
+        if resp.ok:
+            raise ValueError(f"{name} returned invalid JSON.") from None
+        payload = {}
+    if not isinstance(payload, dict):
+        raise ValueError(f"{name} returned an unexpected response.")
+    error = payload.get("error") or payload.get("_deferred_error")
+    if not resp.ok or error:
+        message = error
+        status = resp.status_code
+        if isinstance(error, dict):
+            message = error.get("message") or error.get("detail")
+            status = error.get("status_code", status)
+        message = message or payload.get("detail") or resp.text or resp.reason
+        raise ValueError(f"{name} {operation} error {status}: {message}")
+    return payload
+
+
+def send_to_local_model(provider, model, prompt, images, temperature, maximum_tokens, top_p):
     if not (prompt or "").strip():
         raise ValueError("Prompt is empty.")
 
@@ -537,26 +584,18 @@ def send_to_lmstudio(model, prompt, images, temperature, maximum_tokens, top_p):
         "top_p": float(top_p),
     }
 
-    api_base = get_lmstudio_api_base()
-    resp = get_lmstudio_session().post(
+    api_base = get_local_api_base(provider)
+    resp = get_local_session(provider).post(
         f"{api_base}/chat/completions",
-        headers=get_lmstudio_headers(),
+        headers=get_local_headers(provider),
         json=data,
-        timeout=120,
+        timeout=300 if provider == "unsloth" else 120,
     )
-    if not resp.ok:
-        try:
-            err = resp.json().get("error", {})
-            message = err.get("message") if isinstance(err, dict) else None
-            message = message or resp.text
-        except Exception:
-            message = resp.text or resp.reason
-        raise ValueError(f"LM Studio API error {resp.status_code}: {message}")
-
-    payload = resp.json()
+    payload = read_local_response(resp, provider)
+    name = LOCAL_PROVIDER_NAMES[provider]
     choices = payload.get("choices") or []
     if not choices:
-        raise ValueError("LM Studio returned no choices.")
+        raise ValueError(f"{name} returned no choices.")
     message = choices[0].get("message") or {}
     content = message.get("content", "")
     if isinstance(content, list):
@@ -565,7 +604,7 @@ def send_to_lmstudio(model, prompt, images, temperature, maximum_tokens, top_p):
         text = str(content or "")
     if text.strip():
         return text.strip()
-    raise ValueError("LM Studio returned an empty response.")
+    raise ValueError(f"{name} returned an empty response.")
 
 def send_to_selected_model(model_choice, prompt, images, temperature, maximum_tokens, top_p,
                            progress_callback=None, cancel_token=None):
@@ -594,8 +633,8 @@ def send_to_selected_model(model_choice, prompt, images, temperature, maximum_to
                                      cancel_token=cancel_token)
     if provider == "openrouter":
         return send_to_openrouter(model, prompt, images, temperature, maximum_tokens, top_p)
-    if provider == "lmstudio":
-        return send_to_lmstudio(model, prompt, images, temperature, maximum_tokens, top_p)
+    if provider in LOCAL_PROVIDER_NAMES:
+        return send_to_local_model(provider, model, prompt, images, temperature, maximum_tokens, top_p)
     if provider == "gemini":
         return send_to_gemini(model, prompt, images, temperature, maximum_tokens, top_p)
     if provider == "groq":
@@ -899,12 +938,12 @@ class Script(scripts.Script):
   .mp-output-actions{display:flex !important;gap:var(--mp-gap);align-items:stretch;}
   .mp-output-actions .gr-button{flex:1 1 0;min-width:0;width:100% !important;min-height:var(--mp-control-height) !important;}
 
-  /* mode, flexible model choice, and LMS cleaner stay on one row */
+  /* Keep the model selector flexible next to the mode controls. */
   .mp-model-bar{align-items:center !important;flex-wrap:nowrap !important;width:100% !important;}
-  .mp-model-mode-column{flex:0 0 342px !important;max-width:342px !important;}
+  .mp-model-mode-column{flex:0 1 auto !important;max-width:100% !important;}
   .mp-model-select-column{flex:1 1 0 !important;max-width:none !important;min-width:0 !important;}
   .mp-model-cleaner-column{flex:0 0 var(--mp-control-height) !important;max-width:var(--mp-control-height) !important;min-width:var(--mp-control-height) !important;}
-  .mp-model-mode .wrap{display:flex !important;flex-wrap:nowrap !important;gap:6px !important;}
+  .mp-model-mode .wrap{display:flex !important;flex-wrap:wrap !important;gap:6px !important;}
   .mp-model-mode label{display:inline-flex !important;white-space:nowrap !important;margin:0 !important;}
   @media(max-width:640px){
     .mp-model-bar{flex-wrap:wrap !important;}
@@ -1055,7 +1094,7 @@ class Script(scripts.Script):
                 elem_id=self.elem_id("mp_model_bar"),
                 elem_classes=["mp-compact-row", "mp-primary-control-row", "mp-model-bar"],
             ):
-                with gr.Column(scale=0, min_width=342, elem_classes=["mp-model-mode-column"]):
+                with gr.Column(scale=0, min_width=0, elem_classes=["mp-model-mode-column"]):
                     model_mode = gr.Radio(
                         choices=list(MODEL_MODES), value=DEFAULT_MODEL_MODE,
                         show_label=False, container=False, elem_classes=["mp-model-mode"],
@@ -1089,7 +1128,7 @@ class Script(scripts.Script):
                         gr.Warning(f"Could not load {mode} models: {exc}")
                 value = choices[0] if choices else None
                 return (gr.update(choices=choices, value=value),
-                        gr.update(visible=mode in ("LMS mode", "CLIP mode")))
+                        gr.update(visible=mode in LOCAL_MODEL_MODES or mode == "CLIP mode"))
 
             # ===== Presets row =====
             initial_presets = _preset_store.load()
@@ -1703,11 +1742,14 @@ class Script(scripts.Script):
                 finally:
                     if cancel_token:
                         generation_registry.finish(key, cancel_token)
-                    if shared.opts.mistral_auto_unload_models and provider == "lmstudio":
+                    if shared.opts.mistral_auto_unload_models and provider in LOCAL_PROVIDER_NAMES:
                         try:
-                            unload_lmstudio_model(normalized_model)
+                            if provider == "unsloth":
+                                unload_unsloth_model(normalized_model)
+                            else:
+                                unload_lmstudio_model(normalized_model)
                         except Exception as unload_error:
-                            message = f"LM Studio auto-unload failed: {unload_error}"
+                            message = f"{LOCAL_PROVIDER_NAMES[provider]} auto-unload failed: {unload_error}"
                             print(f"Mistral++: {message}")
                             if hasattr(gr, "Warning"):
                                 gr.Warning(message)
@@ -1754,6 +1796,8 @@ def on_ui_settings():
         "openrouter_api_key",
         "lmstudio_api_base",
         "lmstudio_api_key",
+        "unsloth_api_base",
+        "unsloth_api_key",
         "mistral_auto_unload_models",
         "mistral_unload_text_encoder_only",
         "mistral_image_max_size",
@@ -1807,8 +1851,18 @@ def on_ui_settings():
     )
 
     shared.opts.add_option(
+        "unsloth_api_base",
+        shared.OptionInfo(UNSLOTH_DEFAULT_API_BASE, "Unsloth Studio API Base", section=section)
+    )
+
+    shared.opts.add_option(
+        "unsloth_api_key",
+        shared.OptionInfo("", "Unsloth Studio API Key", section=section)
+    )
+
+    shared.opts.add_option(
         "mistral_auto_unload_models",
-        shared.OptionInfo(True, "Auto-unload models after request (LM Studio and selected CLIP files)", section=section)
+        shared.OptionInfo(True, "Auto-unload models after request (LM Studio, Unsloth Studio, and CLIP)", section=section)
     )
 
     shared.opts.add_option(

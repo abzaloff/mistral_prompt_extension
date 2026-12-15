@@ -1,6 +1,6 @@
-# Mistral + Gemini + Groq + OpenRouter + LM Studio Prompt Extension
+# Mistral + Gemini + Groq + OpenRouter + LM Studio + Unsloth Studio Prompt Extension
 
-Extension for Forge/Stable Diffusion WebUI that generates prompts from images using current Mistral Large, Medium, Small, and Ministral 3B/8B/14B models, current Gemini Flash/Flash-Lite/Pro models, Groq (`qwen/qwen3.8-27b`), free multimodal OpenRouter models, or local LM Studio models through its OpenAI-compatible API.
+Extension for Forge/Stable Diffusion WebUI that generates prompts from images using current Mistral Large, Medium, Small, and Ministral 3B/8B/14B models, current Gemini Flash/Flash-Lite/Pro models, Groq (`qwen/qwen3.8-27b`), free multimodal OpenRouter models, or local models from LM Studio and Unsloth Studio.
 
 ## What It Does
 
@@ -9,8 +9,8 @@ Extension for Forge/Stable Diffusion WebUI that generates prompts from images us
 - Shows a custom preview gallery with per-image delete, remove-last, and clear-all actions
 - Offers `Stitch mode` below the previews to send all uploaded images as one horizontal image
 - Sends text and optional images plus your prompt template to the selected model
-- Supports Mistral, Gemini, Groq, OpenRouter, LM Studio, and the current Forge model's text encoder from the same UI
-- Can refresh LM Studio models from the local server without restarting WebUI
+- Supports Mistral, Gemini, Groq, OpenRouter, LM Studio, Unsloth Studio, and the current Forge model's text encoder from the same UI
+- Refreshes LM Studio and Unsloth Studio model lists from their local servers without restarting WebUI
 - Can send a reusable instruction plus a separate source prompt for local text-model prompt improvement
 - Lets you append extra text to the generated prompt
 - Inserts the result directly into `txt2img` or `img2img` prompt field
@@ -28,6 +28,7 @@ Extension for Forge/Stable Diffusion WebUI that generates prompts from images us
 - **Groq API key is required for the Groq model**
 - Groq free-tier availability and quotas depend on your GroqCloud account. The included `qwen/qwen3.8-27b` model is currently a preview model.
 - **LM Studio must be running with its local server enabled for LM Studio models**
+- **Unsloth Studio must be running for Unsloth models**
 - **OpenRouter API key is required for OpenRouter models**. Free-model availability, quotas, and data policies depend on OpenRouter and the routed provider.
 
 ## Setup
@@ -42,6 +43,8 @@ Extension for Forge/Stable Diffusion WebUI that generates prompts from images us
    - `OpenRouter API Key` (required for OpenRouter models; get one at https://openrouter.ai/settings/keys)
    - `LM Studio API Base` (default: `http://127.0.0.1:1234/v1`)
    - `LM Studio API Key` (optional, only if your local server requires one)
+   - `Unsloth Studio API Base` (default `http://127.0.0.1:8888/v1`). Use the address shown in Studio if it runs on a different port.
+   - `Unsloth Studio API Key`. Create a **Full access** key in Unsloth Studio under **Settings → API** for model discovery, loading and automatic unloading.
    - Optional image limits:
      - `Max image size sent to model (longest side, px)`
      - `Max JPEG size sent to model (KB)`
@@ -60,9 +63,10 @@ Individual file symlinks are also supported. Saving under the same name updates 
    - Enable `Stitch mode` below the previews to combine them left to right. Each image is scaled to the first image's height while keeping its aspect ratio.
 3. Choose or edit an initial preset prompt.
 4. Optionally paste an existing prompt into `Prompt to improve`.
-5. Choose `API mode`, `LMS mode`, or `CLIP mode`, then choose a model.
-   - Entering LMS mode refreshes the available LM Studio models automatically.
-   - Settings → Mistral++ → `Auto-unload models after request` releases LM Studio models and the private CLIP worker after generation.
+5. Choose `API mode`, `LMS mode`, `Unsloth mode`, or `CLIP mode`, then choose a model.
+   - Entering `LMS mode` or `Unsloth mode` refreshes that server's model list automatically.
+   - In Unsloth Studio, enable **Switch model by request** under **Settings → API** so Forge can use a model after it has been unloaded.
+   - Settings → Mistral++ → `Auto-unload models after request` releases LM Studio and Unsloth Studio models and the private CLIP worker after generation.
    - Settings → Mistral++ → `Unload only Forge text encoder for CLIP generation` is off by default. Enable it when VRAM is sufficient to keep the rest of Forge's image model loaded.
    - All CLIP generation, including `Current Text Encoder`, uses a private Comfy text backend downloaded into this extension at Forge startup. No separate ComfyUI installation or path configuration is needed. Start Forge without `--skip-install` for the first setup.
    - In CLIP mode, `Current Text Encoder` is first and uses the text encoder file selected for Forge's active model. The remaining choices are text encoder files found by Forge. CLIP generation does not change Forge's selected checkpoint or text encoder.
@@ -90,8 +94,8 @@ These encoders have been tested in `CLIP mode`.
 - Gemini choices: `gemini-3.6-flash`, `gemini-3.5-flash`, `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite`, `gemini-2.5-pro`, `gemini-2.5-flash`, and `gemini-2.5-flash-lite`.
 - Groq choice: `qwen/qwen3.8-27b`. Requests use non-thinking mode and support up to 3 images per request.
 - OpenRouter choices: `inclusionai/ling-3.0-flash-vl:free` and `google/gemma-4-31b-it:free`, supporting text and image input through `/api/v1/chat/completions`.
-- LM Studio models are loaded from `/v1/models` and requests are sent to `/v1/chat/completions`.
-- Image support depends on the selected LM Studio model. Text-only local models may reject image input.
+- LM Studio and Unsloth Studio model lists come from `/v1/models`, and generation uses `/v1/chat/completions`.
+- Image input requires a vision-capable local model.
 - `Prompt to improve` is appended to the selected preset/instruction before the request is sent.
 - Both current and separately selected CLIP choices run in a private worker with Forge's Python and the extension's local Comfy backend; the worker uses Comfy's native `clip.generate`. Forge's selected checkpoint and encoder choice remain unchanged. With the new setting enabled, the extension offloads only Forge's loaded text encoder before CLIP generation; Forge reloads it when needed for image generation. The worker releases GPU weights after each request. Auto-unload also exits the worker and frees the cached encoder; otherwise it stays available for the next request. Generation does not contact an API or LM Studio.
 - The private backend downloads source from [ComfyUI](https://github.com/Comfy-Org/ComfyUI) at a pinned commit. Its license is included in the downloaded `.runtime` folder. This setup follows the private-worker approach used by [forge-ai-prompt](https://github.com/dar06051990-oss/forge-ai-prompt).
